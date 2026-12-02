@@ -372,6 +372,189 @@ app.post('/api/generate', async (req, res) => {
     }
 });
 
+// ═══════════════════════════════════════════════════════════════
+//  SIX DEGREES — WEBHOOK INSTAGRAM DM (Verifica Automatica Zero-Trust)
+//  Variabili ENV richieste su Render:
+//    - IG_VERIFY_TOKEN  (stringa segreta scelta da te, es. fiorentino_ig_2026)
+//    - IG_ACCESS_TOKEN  (token generato su Meta Developers per @fiorentinostudio)
+// ═══════════════════════════════════════════════════════════════
+const crypto = require('crypto');
+
+async function replyInstagramDM(recipientId, text, accessToken) {
+  try {
+    await axios.post(
+      'https://graph.instagram.com/v21.0/me/messages',
+      {
+        recipient: { id: recipientId },
+        message: { text },
+      },
+      {
+        params: { access_token: accessToken },
+        headers: { 'Content-Type': 'application/json' },
+      }
+    );
+  } catch (err) {
+    console.warn('[IG Webhook] Risposta DM fallita:', err.response?.data || err.message);
+  }
+}
+
+async function processInstagramDM(senderId, messageText) {
+  const accessToken = process.env.IG_ACCESS_TOKEN;
+  if (!accessToken) {
+    console.warn('[IG Webhook] IG_ACCESS_TOKEN non configurato su Render.');
+    return;
+  }
+
+  const match = String(messageText || '').toUpperCase().match(/\b(SD|OB|RE)-\d{4}\b/);
+  if (!match) return; // Messaggio normale senza codice OTP
+
+  const code = match[0];
+  const prefix = match[1];
+
+  // 1. Recupera lo username REALE del mittente direttamente da Instagram Graph API
+  let senderUsername = '';
+  try {
+    const profileRes = await axios.get(`https://graph.instagram.com/v21.0/${senderId}`, {
+      params: { fields: 'username', access_token: accessToken },
+    });
+    senderUsername = String(profileRes.data?.username || '').trim().replace(/^@+/, '').toLowerCase();
+  } catch (err) {
+    console.error('[IG Webhook] Errore lettura username mittente:', err.response?.data || err.message);
+    return;
+  }
+
+  if (!senderUsername) return;
+
+  const senderHash = crypto.createHash('sha256').update(senderUsername).digest('hex');
+  const db = admin.firestore();
+
+  // 2A. Verifica profilo (SD-XXXX)
+  if (prefix === 'SD') {
+    const profRef = db.collection('six_degrees_profiles').doc(senderHash);
+    const snap = await profRef.get();
+    if (!snap.exists) {
+      await replyInstagramDM(
+        senderId,
+        `⚠️ Nessuna richiesta attiva trovata per @${senderUsername}. Assicurati di aver inserito esattamente @${senderUsername} su fiorentinostudio.com/six-degrees/.`,
+        accessToken
+      );
+      return;
+    }
+
+    const data = snap.data();
+    if (String(data.verification_code || '').toUpperCase() !== code) {
+      await replyInstagramDM(
+        senderId,
+        `⚠️ Il codice ${code} non corrisponde a quello generato per @${senderUsername}. Controlla il codice sul sito.`,
+        accessToken
+      );
+      return;
+    }
+
+    await profRef.update({
+      is_verified: true,
+      updated_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    console.log(`[IG Webhook] Profilo @${senderUsername} verificato automaticamente!`);
+    await replyInstagramDM(
+      senderId,
+      `✅ Profilo @${senderUsername} verificato! Torna su fiorentinostudio.com/six-degrees/ e clicca "Controlla stato verifica" per caricare il tuo file .zip.`,
+      accessToken
+    );
+    return;
+  }
+
+  // 2B. Richieste Privacy: Oblio (OB-XXXX) o Uscita dall'Oblio (RE-XXXX)
+  const expectedType = prefix === 'OB' ? 'opt_out' : 'unblacklist';
+  const reqSnap = await db
+    .collection('six_degrees_privacy_requests')
+    .where('ig_hash', '==', senderHash)
+    .where('type', '==', expectedType)
+    .where('verification_code', '==', code)
+    .limit(1)
+    .get();
+
+  if (reqSnap.empty) {
+    await replyInstagramDM(
+      senderId,
+      `⚠️ Nessuna richiesta corrispondente al codice ${code} per @${senderUsername}.`,
+      accessToken
+    );
+    return;
+  }
+
+  const reqDoc = reqSnap.docs[0];
+
+  if (expectedType === 'opt_out') {
+    await db.collection('six_degrees_blacklist').doc(senderHash).set({
+      ig_hash: senderHash,
+      created_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+    const profSnap = await db.collection('six_degrees_profiles').doc(senderHash).get();
+    if (profSnap.exists) {
+      const ownerUid = profSnap.data()?.ownerUid;
+      await profSnap.ref.delete();
+      if (ownerUid) {
+        await db.collection('six_degrees_owners').doc(ownerUid).delete().catch(() => {});
+      }
+    }
+    await db.collection('six_degrees_connections').doc(senderHash).delete().catch(() => {});
+    await reqDoc.ref.delete();
+    console.log(`[IG Webhook] Opt-Out confermato automaticamente per @${senderUsername}`);
+    await replyInstagramDM(
+      senderId,
+      `✅ @${senderUsername} è stato inserito nella Lista dell'Oblio e rimosso da Six Degrees.`,
+      accessToken
+    );
+  } else {
+    await db.collection('six_degrees_blacklist').doc(senderHash).delete().catch(() => {});
+    await reqDoc.ref.delete();
+    console.log(`[IG Webhook] Uscita dall'Oblio confermata per @${senderUsername}`);
+    await replyInstagramDM(
+      senderId,
+      `✅ @${senderUsername} è stato rimosso dalla Lista dell'Oblio! Ora puoi tornare su fiorentinostudio.com/six-degrees/.`,
+      accessToken
+    );
+  }
+}
+
+// Verifica iniziale del Webhook da parte di Meta
+app.get('/webhook/instagram', (req, res) => {
+  const mode      = req.query['hub.mode'];
+  const token     = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+
+  if (mode === 'subscribe' && token && token === process.env.IG_VERIFY_TOKEN) {
+    console.log('[IG Webhook] Verifica Meta completata con successo!');
+    return res.status(200).send(challenge);
+  }
+  console.warn('[IG Webhook] Verifica fallita: token non corrispondente.');
+  return res.sendStatus(403);
+});
+
+// Ricezione DM in tempo reale da Instagram
+app.post('/webhook/instagram', (req, res) => {
+  const body = req.body;
+  // Risponde subito 200 OK come richiesto da Meta
+  res.status(200).send('EVENT_RECEIVED');
+
+  if (!body || body.object !== 'instagram' || !Array.isArray(body.entry)) return;
+
+  for (const entry of body.entry) {
+    const messagingEvents = Array.isArray(entry.messaging) ? entry.messaging : [];
+    for (const event of messagingEvents) {
+      if (event.message?.is_echo) continue;
+      const senderId = event.sender?.id;
+      const text = event.message?.text;
+      if (senderId && text) {
+        processInstagramDM(senderId, text).catch((err) => {
+          console.error('[IG Webhook] Errore elaborazione DM:', err);
+        });
+      }
+    }
+  }
+});
+
 // ── AVVIO ─────────────────────────────────────────────────────
 app.listen(PORT, () => {
   console.log(`✦ FiorentinoStudio backend attivo su porta ${PORT}`);
