@@ -383,10 +383,18 @@ app.post('/api/generate', async (req, res) => {
 // ═══════════════════════════════════════════════════════════════
 const crypto = require('crypto');
 
+// I token "IGA..." usano graph.instagram.com, mentre i token "EAA..." usano graph.facebook.com
+function getMetaGraphBaseUrl(accessToken) {
+  return String(accessToken || '').startsWith('IG')
+    ? 'https://graph.instagram.com/v21.0'
+    : 'https://graph.facebook.com/v21.0';
+}
+
 async function replyInstagramDM(recipientId, text, accessToken) {
+  const baseUrl = getMetaGraphBaseUrl(accessToken);
   try {
     await axios.post(
-      'https://graph.instagram.com/v21.0/me/messages',
+      `${baseUrl}/me/messages`,
       {
         recipient: { id: recipientId },
         message: { text },
@@ -410,7 +418,8 @@ async function processInstagramDM(senderId, messageText) {
     return;
   }
 
-  console.log(`[IG Webhook] DM ricevuto da senderId=${senderId}: "${String(messageText || '').slice(0, 60)}"`);
+  const baseUrl = getMetaGraphBaseUrl(accessToken);
+  console.log(`[IG Webhook] DM ricevuto da senderId=${senderId}: "${String(messageText || '').slice(0, 60)}" (host=${baseUrl})`);
 
   const match = String(messageText || '').toUpperCase().match(/\b(SD|OB|RE)-\d{4}\b/);
   if (!match) return; // Messaggio normale senza codice OTP
@@ -418,10 +427,10 @@ async function processInstagramDM(senderId, messageText) {
   const code = match[0];
   const prefix = match[1];
 
-  // 1. Recupera lo username REALE del mittente direttamente da Instagram Graph API
+  // 1. Recupera lo username REALE del mittente direttamente da Meta Graph API
   let senderUsername = '';
   try {
-    const profileRes = await axios.get(`https://graph.instagram.com/v21.0/${senderId}`, {
+    const profileRes = await axios.get(`${baseUrl}/${senderId}`, {
       params: { fields: 'username', access_token: accessToken },
     });
     senderUsername = String(profileRes.data?.username || '').trim().replace(/^@+/, '').toLowerCase();
