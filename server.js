@@ -18,6 +18,8 @@ require('dotenv').config();
 const express      = require('express');
 const cookieParser = require('cookie-parser');
 const cors         = require('cors');
+const helmet       = require('helmet');
+const rateLimit    = require('express-rate-limit');
 const admin        = require('firebase-admin');
 const axios        = require('axios');
 const multer       = require('multer');
@@ -25,6 +27,9 @@ const fs           = require('fs');
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
+
+// Essenziale su Render (reverse proxy) per ottenere l'IP reale nei rate limiter
+app.set('trust proxy', 1);
 
 // ── FIREBASE ADMIN INIT ───────────────────────────────────────
 // Scarica il file service account da:
@@ -39,7 +44,13 @@ if (!admin.apps.length) {
 }
 
 // ── MIDDLEWARE ────────────────────────────────────────────────
-app.use(express.json());
+app.use(helmet());
+app.use(express.json({
+  limit: '1mb',
+  verify: (req, _res, buf) => {
+    req.rawBody = buf;
+  }
+}));
 app.use(cookieParser());
 const upload = multer({ dest: 'uploads/' });
 
@@ -421,7 +432,7 @@ async function processInstagramDM(senderId, messageText) {
   const baseUrl = getMetaGraphBaseUrl(accessToken);
   console.log(`[IG Webhook] DM ricevuto da senderId=${senderId}: "${String(messageText || '').slice(0, 60)}" (host=${baseUrl})`);
 
-  const match = String(messageText || '').toUpperCase().match(/\b(SD|OB|RE)-\d{4}\b/);
+  const match = String(messageText || '').toUpperCase().match(/\b(SD|OB|RE)-[A-Z0-9]{4,8}\b/);
   if (!match) return; // Messaggio normale senza codice OTP
 
   const code = match[0];
@@ -449,7 +460,7 @@ async function processInstagramDM(senderId, messageText) {
   const senderHash = crypto.createHash('sha256').update(senderUsername).digest('hex');
   const db = admin.firestore();
 
-  // 2A. Verifica profilo (SD-XXXX): registra la ricevuta reale del DM
+  // 2A. Verifica profilo (SD-XXXXXX): registra la ricevuta reale del DM (valida 15 minuti)
   // L'utente entrerà nella lista in attesa su /admin SOLO dopo questa ricevuta reale!
   if (prefix === 'SD') {
     await db.collection('six_degrees_dm_receipts').doc(senderHash).set({
@@ -457,6 +468,7 @@ async function processInstagramDM(senderId, messageText) {
       username: senderUsername,
       code,
       sender_id: String(senderId),
+      received_at_ms: Date.now(),
       received_at: admin.firestore.FieldValue.serverTimestamp(),
     });
     console.log(`[IG Webhook] Ricevuta DM salvata per @${senderUsername} (${code})`);
@@ -523,10 +535,43 @@ async function processInstagramDM(senderId, messageText) {
   }
 }
 
+const DM_RECEIPT_TTL_MS = 15 * 60 * 1000; // 15 minuti di validità per ogni ricevuta DM
+
+function timingSafeEqualStr(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// Verifica firma HMAC-SHA256 di Meta (X-Hub-Signature-256) contro spoofing webhook
+function verifyMetaWebhookSignature(req) {
+  const appSecret = String(process.env.META_APP_SECRET || '').trim();
+  if (!appSecret) return true; // Se non configurato ancora su Render, non blocca il webhook
+
+  const sigHeader = String(req.headers['x-hub-signature-256'] || '');
+  if (!sigHeader.startsWith('sha256=') || !req.rawBody) return false;
+
+  const expected = 'sha256=' + crypto
+    .createHmac('sha256', appSecret)
+    .update(req.rawBody)
+    .digest('hex');
+
+  return timingSafeEqualStr(sigHeader, expected);
+}
+
+// Rate limiter anti brute-force & bot su verifica DM (max 10 tentativi ogni 15 min per IP)
+const dmClaimLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Troppi tentativi di verifica ravvicinati. Attendi qualche minuto e riprova.' },
+});
+
 // Endpoint chiamato da Six Degrees quando l'utente clicca "Ho inviato il DM · Verifica":
-// Aggiunge l'utente alla lista in attesa su /admin SOLO SE il DM è davvero arrivato
-// su @fiorentinostudio da quello stesso @username con esattamente quel codice SD-XXXX!
-app.post('/api/six-degrees/submit-dm-claim', async (req, res) => {
+// Transazione atomica Firestore + checkRevoked + timing-safe + TTL 15 min + zero leak del codice!
+app.post('/api/six-degrees/submit-dm-claim', dmClaimLimiter, async (req, res) => {
   try {
     const authHeader = String(req.headers.authorization || '');
     const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -534,7 +579,13 @@ app.post('/api/six-degrees/submit-dm-claim', async (req, res) => {
       return res.status(401).json({ error: 'Devi effettuare il login con Google.' });
     }
 
-    const decoded = await admin.auth().verifyIdToken(idToken);
+    let decoded;
+    try {
+      decoded = await admin.auth().verifyIdToken(idToken, true); // checkRevoked=true
+    } catch {
+      return res.status(401).json({ error: 'Sessione Google scaduta o non valida. Accedi di nuovo.' });
+    }
+
     const uid = decoded.uid;
     const email = decoded.email || null;
 
@@ -544,87 +595,138 @@ app.post('/api/six-degrees/submit-dm-claim', async (req, res) => {
     if (!username || !/^[a-z0-9._]{1,64}$/.test(username)) {
       return res.status(400).json({ error: 'Username Instagram non valido.' });
     }
-    if (!/^SD-\d{4}$/.test(code)) {
+    if (!/^SD-[A-Z0-9]{4,8}$/.test(code)) {
       return res.status(400).json({ error: 'Codice OTP non valido.' });
     }
 
     const igHash = crypto.createHash('sha256').update(username).digest('hex');
     const db = admin.firestore();
 
-    // 1. Controlla blacklist GDPR
-    const blSnap = await db.collection('six_degrees_blacklist').doc(igHash).get();
-    if (blSnap.exists) {
-      return res.status(403).json({
-        error: 'Questo profilo è nella Lista dell’Oblio (Opt-Out). Esci prima dall’oblio per registrarti.',
-      });
-    }
-
-    // 2. Vincolo rigoroso 1 Account Google = 1 Profilo IG (valido per tutti, incluso Admin)
-    const ownerSnap = await db.collection('six_degrees_owners').doc(uid).get();
-    if (ownerSnap.exists && ownerSnap.data()?.ig_hash !== igHash) {
-      return res.status(409).json({
-        error: `Questo account Google è già associato a @${ownerSnap.data()?.username}. Elimina prima quel profilo se vuoi cambiarlo.`,
-      });
-    }
-
-    // 3. Controlla che il profilo non appartenga già a un altro account Google
-    const existingProf = await db.collection('six_degrees_profiles').doc(igHash).get();
-    if (existingProf.exists && existingProf.data()?.ownerUid !== uid) {
-      return res.status(409).json({
-        error: `Il profilo @${username} è già stato collegato da un altro account Google.`,
-      });
-    }
-
-    // 4. CONTROLLO CHIAVE: verifica la ricevuta reale del DM arrivato su @fiorentinostudio!
+    const blRef      = db.collection('six_degrees_blacklist').doc(igHash);
+    const ownerRef   = db.collection('six_degrees_owners').doc(uid);
+    const profRef    = db.collection('six_degrees_profiles').doc(igHash);
     const receiptRef = db.collection('six_degrees_dm_receipts').doc(igHash);
-    const receiptSnap = await receiptRef.get();
-    if (!receiptSnap.exists) {
-      return res.status(400).json({
-        error: `Nessun DM trovato su @fiorentinostudio da @${username}. Invia il codice ${code} in DM dal tuo profilo reale e riprova tra qualche secondo.`,
+
+    // Transazione atomica: previene race condition da richieste parallele (bot/AI)
+    const txResult = await db.runTransaction(async (tx) => {
+      const [blSnap, ownerSnap, profSnap, receiptSnap] = await Promise.all([
+        tx.get(blRef),
+        tx.get(ownerRef),
+        tx.get(profRef),
+        tx.get(receiptRef),
+      ]);
+
+      // 1. Controlla blacklist GDPR
+      if (blSnap.exists) {
+        return {
+          status: 403,
+          error: 'Questo profilo è nella Lista dell’Oblio (Opt-Out). Esci prima dall’oblio per registrarti.',
+        };
+      }
+
+      // 2. Vincolo rigoroso 1 Account Google = 1 Profilo IG (valido per tutti, incluso Admin)
+      if (ownerSnap.exists && ownerSnap.data()?.ig_hash !== igHash) {
+        return {
+          status: 409,
+          error: `Questo account Google è già associato a @${ownerSnap.data()?.username}. Elimina prima quel profilo se vuoi cambiarlo.`,
+        };
+      }
+
+      // 3. Controlla che il profilo non appartenga già a un altro account Google
+      if (profSnap.exists && profSnap.data()?.ownerUid !== uid) {
+        return {
+          status: 409,
+          error: `Il profilo @${username} è già stato collegato da un altro account Google.`,
+        };
+      }
+
+      // Se l'utente aveva già questo profilo verificato, non azzerare is_verified
+      if (profSnap.exists && profSnap.data()?.is_verified === true) {
+        return {
+          status: 200,
+          profile: {
+            ig_hash: igHash,
+            username,
+            email,
+            ownerUid: uid,
+            verification_code: String(profSnap.data()?.verification_code || code),
+            is_verified: true,
+          },
+        };
+      }
+
+      // 4. CONTROLLO CHIAVE: verifica la ricevuta reale del DM arrivato su @fiorentinostudio
+      if (!receiptSnap.exists) {
+        return {
+          status: 400,
+          error: `Nessun DM recente trovato su @fiorentinostudio da @${username}. Invia il codice ${code} in DM dal tuo profilo reale e riprova tra qualche secondo.`,
+        };
+      }
+
+      const receipt = receiptSnap.data();
+      const receivedAtMs = typeof receipt.received_at_ms === 'number'
+        ? receipt.received_at_ms
+        : (receipt.received_at?.toMillis ? receipt.received_at.toMillis() : 0);
+
+      if (!receivedAtMs || Date.now() - receivedAtMs > DM_RECEIPT_TTL_MS) {
+        tx.delete(receiptRef);
+        return {
+          status: 400,
+          error: `Il DM precedente è scaduto (validità 15 minuti). Invia nuovamente ${code} a @fiorentinostudio e riprova.`,
+        };
+      }
+
+      const codeMatches = timingSafeEqualStr(String(receipt.code || '').toUpperCase(), code);
+      const userMatches = timingSafeEqualStr(String(receipt.username || '').toLowerCase(), username);
+
+      // ZERO information disclosure: non rivelare MAI il codice presente nella ricevuta!
+      if (!codeMatches || !userMatches) {
+        return {
+          status: 400,
+          error: `Il codice ricevuto in DM da @${username} non corrisponde a ${code}. Invia esattamente ${code} a @fiorentinostudio e riprova.`,
+        };
+      }
+
+      // 5. DM confermato! Scrive atomicamente owner + profilo in attesa su /admin e consuma la ricevuta
+      tx.set(ownerRef, {
+        ig_hash: igHash,
+        username,
+        updated_at: admin.firestore.FieldValue.serverTimestamp(),
       });
-    }
 
-    const receipt = receiptSnap.data();
-    if (String(receipt.code || '').toUpperCase() !== code || String(receipt.username || '').toLowerCase() !== username) {
-      return res.status(400).json({
-        error: `Il codice ricevuto in DM da @${username} (${receipt.code}) non corrisponde a ${code}. Invia esattamente ${code} e riprova.`,
-      });
-    }
-
-    // 5. DM confermato! Ora aggiunge il profilo alla lista "In attesa" su /admin
-    await db.collection('six_degrees_owners').doc(uid).set({
-      ig_hash: igHash,
-      username,
-      updated_at: admin.firestore.FieldValue.serverTimestamp(),
-    });
-
-    await db.collection('six_degrees_profiles').doc(igHash).set({
-      ig_hash: igHash,
-      username,
-      email,
-      ownerUid: uid,
-      verification_code: code,
-      is_verified: false,
-      dm_confirmed: true,
-      created_at: admin.firestore.FieldValue.serverTimestamp(),
-      updated_at: admin.firestore.FieldValue.serverTimestamp(),
-    });
-
-    // Consuma la ricevuta DM
-    await receiptRef.delete().catch(() => {});
-
-    console.log(`[SixDegrees] DM verificato per @${username} (${code}) → aggiunto in attesa su /admin`);
-    return res.json({
-      ok: true,
-      profile: {
+      tx.set(profRef, {
         ig_hash: igHash,
         username,
         email,
         ownerUid: uid,
         verification_code: code,
         is_verified: false,
-      },
+        dm_confirmed: true,
+        created_at: admin.firestore.FieldValue.serverTimestamp(),
+        updated_at: admin.firestore.FieldValue.serverTimestamp(),
+      });
+
+      tx.delete(receiptRef);
+
+      return {
+        status: 200,
+        profile: {
+          ig_hash: igHash,
+          username,
+          email,
+          ownerUid: uid,
+          verification_code: code,
+          is_verified: false,
+        },
+      };
     });
+
+    if (txResult.status !== 200) {
+      return res.status(txResult.status).json({ error: txResult.error });
+    }
+
+    console.log(`[SixDegrees] DM verificato atomicamente per @${username} → aggiunto in attesa su /admin`);
+    return res.json({ ok: true, profile: txResult.profile });
   } catch (err) {
     console.error('[SixDegrees] Errore submit-dm-claim:', err);
     return res.status(500).json({ error: 'Errore interno verifica DM.' });
@@ -637,7 +739,7 @@ app.get('/webhook/instagram', (req, res) => {
   const token     = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
 
-  if (mode === 'subscribe' && token && token === process.env.IG_VERIFY_TOKEN) {
+  if (mode === 'subscribe' && token && timingSafeEqualStr(token, process.env.IG_VERIFY_TOKEN || '')) {
     console.log('[IG Webhook] Verifica Meta completata con successo!');
     return res.status(200).send(challenge);
   }
@@ -645,8 +747,13 @@ app.get('/webhook/instagram', (req, res) => {
   return res.sendStatus(403);
 });
 
-// Ricezione DM in tempo reale da Instagram
+// Ricezione DM in tempo reale da Instagram (con verifica firma crittografica Meta)
 app.post('/webhook/instagram', (req, res) => {
+  if (!verifyMetaWebhookSignature(req)) {
+    console.warn('[IG Webhook] Firma X-Hub-Signature-256 non valida — richiesta bloccata.');
+    return res.sendStatus(403);
+  }
+
   const body = req.body;
   // Risponde subito 200 OK come richiesto da Meta
   res.status(200).send('EVENT_RECEIVED');
