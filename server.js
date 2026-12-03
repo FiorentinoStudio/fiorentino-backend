@@ -48,7 +48,9 @@ const allowedOrigins = [
   'http://localhost:5500',      // Live Server locale
   'http://localhost:3000',
   'http://127.0.0.1:5500',
-  process.env.FRONTEND_URL      // Es: https://fiorentino.studio
+  'https://fiorentinostudio.com',
+  'https://www.fiorentinostudio.com',
+  process.env.FRONTEND_URL      // Es: https://fiorentinostudio.com
 ].filter(Boolean);
 
 app.use(cors({
@@ -59,6 +61,7 @@ app.use(cors({
       callback(new Error('CORS non autorizzato: ' + origin));
     }
   },
+  allowedHeaders: ['Content-Type', 'Authorization'],
   credentials: true   // ← ESSENZIALE per i cookie cross-origin
 }));
 
@@ -399,11 +402,15 @@ async function replyInstagramDM(recipientId, text, accessToken) {
 }
 
 async function processInstagramDM(senderId, messageText) {
-  const accessToken = process.env.IG_ACCESS_TOKEN;
+  const accessToken = String(process.env.IG_ACCESS_TOKEN || '')
+    .trim()
+    .replace(/^["']|["']$/g, '');
   if (!accessToken) {
     console.warn('[IG Webhook] IG_ACCESS_TOKEN non configurato su Render.');
     return;
   }
+
+  console.log(`[IG Webhook] DM ricevuto da senderId=${senderId}: "${String(messageText || '').slice(0, 60)}"`);
 
   const match = String(messageText || '').toUpperCase().match(/\b(SD|OB|RE)-\d{4}\b/);
   if (!match) return; // Messaggio normale senza codice OTP
@@ -423,42 +430,31 @@ async function processInstagramDM(senderId, messageText) {
     return;
   }
 
-  if (!senderUsername) return;
+  if (!senderUsername) {
+    console.warn('[IG Webhook] Username mittente vuoto per senderId=', senderId);
+    return;
+  }
+
+  console.log(`[IG Webhook] Mittente risolto: @${senderUsername} · codice=${code}`);
 
   const senderHash = crypto.createHash('sha256').update(senderUsername).digest('hex');
   const db = admin.firestore();
 
-  // 2A. Verifica profilo (SD-XXXX)
+  // 2A. Verifica profilo (SD-XXXX): registra la ricevuta reale del DM
+  // L'utente entrerà nella lista in attesa su /admin SOLO dopo questa ricevuta reale!
   if (prefix === 'SD') {
-    const profRef = db.collection('six_degrees_profiles').doc(senderHash);
-    const snap = await profRef.get();
-    if (!snap.exists) {
-      await replyInstagramDM(
-        senderId,
-        `⚠️ Nessuna richiesta attiva trovata per @${senderUsername}. Assicurati di aver inserito esattamente @${senderUsername} su fiorentinostudio.com/six-degrees/.`,
-        accessToken
-      );
-      return;
-    }
-
-    const data = snap.data();
-    if (String(data.verification_code || '').toUpperCase() !== code) {
-      await replyInstagramDM(
-        senderId,
-        `⚠️ Il codice ${code} non corrisponde a quello generato per @${senderUsername}. Controlla il codice sul sito.`,
-        accessToken
-      );
-      return;
-    }
-
-    await profRef.update({
-      is_verified: true,
-      updated_at: admin.firestore.FieldValue.serverTimestamp(),
+    await db.collection('six_degrees_dm_receipts').doc(senderHash).set({
+      ig_hash: senderHash,
+      username: senderUsername,
+      code,
+      sender_id: String(senderId),
+      received_at: admin.firestore.FieldValue.serverTimestamp(),
     });
-    console.log(`[IG Webhook] Profilo @${senderUsername} verificato automaticamente!`);
+    console.log(`[IG Webhook] Ricevuta DM salvata per @${senderUsername} (${code})`);
+
     await replyInstagramDM(
       senderId,
-      `✅ Profilo @${senderUsername} verificato! Torna su fiorentinostudio.com/six-degrees/ e clicca "Controlla stato verifica" per caricare il tuo file .zip.`,
+      `📩 Codice ${code} ricevuto da @${senderUsername}! Torna su fiorentinostudio.com/six-degrees/ e clicca "Ho inviato il DM · Verifica".`,
       accessToken
     );
     return;
@@ -517,6 +513,114 @@ async function processInstagramDM(senderId, messageText) {
     );
   }
 }
+
+// Endpoint chiamato da Six Degrees quando l'utente clicca "Ho inviato il DM · Verifica":
+// Aggiunge l'utente alla lista in attesa su /admin SOLO SE il DM è davvero arrivato
+// su @fiorentinostudio da quello stesso @username con esattamente quel codice SD-XXXX!
+app.post('/api/six-degrees/submit-dm-claim', async (req, res) => {
+  try {
+    const authHeader = String(req.headers.authorization || '');
+    const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!idToken) {
+      return res.status(401).json({ error: 'Devi effettuare il login con Google.' });
+    }
+
+    const decoded = await admin.auth().verifyIdToken(idToken);
+    const uid = decoded.uid;
+    const email = decoded.email || null;
+
+    const username = String(req.body?.username || '').trim().replace(/^@+/, '').toLowerCase();
+    const code = String(req.body?.code || '').trim().toUpperCase();
+
+    if (!username || !/^[a-z0-9._]{1,64}$/.test(username)) {
+      return res.status(400).json({ error: 'Username Instagram non valido.' });
+    }
+    if (!/^SD-\d{4}$/.test(code)) {
+      return res.status(400).json({ error: 'Codice OTP non valido.' });
+    }
+
+    const igHash = crypto.createHash('sha256').update(username).digest('hex');
+    const db = admin.firestore();
+
+    // 1. Controlla blacklist GDPR
+    const blSnap = await db.collection('six_degrees_blacklist').doc(igHash).get();
+    if (blSnap.exists) {
+      return res.status(403).json({
+        error: 'Questo profilo è nella Lista dell’Oblio (Opt-Out). Esci prima dall’oblio per registrarti.',
+      });
+    }
+
+    // 2. Vincolo rigoroso 1 Account Google = 1 Profilo IG (valido per tutti, incluso Admin)
+    const ownerSnap = await db.collection('six_degrees_owners').doc(uid).get();
+    if (ownerSnap.exists && ownerSnap.data()?.ig_hash !== igHash) {
+      return res.status(409).json({
+        error: `Questo account Google è già associato a @${ownerSnap.data()?.username}. Elimina prima quel profilo se vuoi cambiarlo.`,
+      });
+    }
+
+    // 3. Controlla che il profilo non appartenga già a un altro account Google
+    const existingProf = await db.collection('six_degrees_profiles').doc(igHash).get();
+    if (existingProf.exists && existingProf.data()?.ownerUid !== uid) {
+      return res.status(409).json({
+        error: `Il profilo @${username} è già stato collegato da un altro account Google.`,
+      });
+    }
+
+    // 4. CONTROLLO CHIAVE: verifica la ricevuta reale del DM arrivato su @fiorentinostudio!
+    const receiptRef = db.collection('six_degrees_dm_receipts').doc(igHash);
+    const receiptSnap = await receiptRef.get();
+    if (!receiptSnap.exists) {
+      return res.status(400).json({
+        error: `Nessun DM trovato su @fiorentinostudio da @${username}. Invia il codice ${code} in DM dal tuo profilo reale e riprova tra qualche secondo.`,
+      });
+    }
+
+    const receipt = receiptSnap.data();
+    if (String(receipt.code || '').toUpperCase() !== code || String(receipt.username || '').toLowerCase() !== username) {
+      return res.status(400).json({
+        error: `Il codice ricevuto in DM da @${username} (${receipt.code}) non corrisponde a ${code}. Invia esattamente ${code} e riprova.`,
+      });
+    }
+
+    // 5. DM confermato! Ora aggiunge il profilo alla lista "In attesa" su /admin
+    await db.collection('six_degrees_owners').doc(uid).set({
+      ig_hash: igHash,
+      username,
+      updated_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    await db.collection('six_degrees_profiles').doc(igHash).set({
+      ig_hash: igHash,
+      username,
+      email,
+      ownerUid: uid,
+      verification_code: code,
+      is_verified: false,
+      dm_confirmed: true,
+      created_at: admin.firestore.FieldValue.serverTimestamp(),
+      updated_at: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    // Consuma la ricevuta DM
+    await receiptRef.delete().catch(() => {});
+
+    console.log(`[SixDegrees] DM verificato per @${username} (${code}) → aggiunto in attesa su /admin`);
+    return res.json({
+      ok: true,
+      profile: {
+        ig_hash: igHash,
+        username,
+        email,
+        ownerUid: uid,
+        verification_code: code,
+        is_verified: false,
+      },
+    });
+  } catch (err) {
+    console.error('[SixDegrees] Errore submit-dm-claim:', err);
+    return res.status(500).json({ error: 'Errore interno verifica DM.' });
+  }
+});
 
 // Verifica iniziale del Webhook da parte di Meta
 app.get('/webhook/instagram', (req, res) => {
